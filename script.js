@@ -37,7 +37,7 @@ function getFrontMatterValue(markdown, key) {
 
 function getMarkdownTitle(markdown, fallback) {
     return getFrontMatterValue(markdown, "title") ||
-        ((markdown.match(/^#\s+(.*)$/m) || [])[1] || fallback).trim();
+        ((markdown.match(/^#{1,3}\s+(.*)$/m) || [])[1] || fallback).trim();
 }
 
 function getMarkdownId(markdown, fallbackSlug) {
@@ -47,6 +47,52 @@ function getMarkdownId(markdown, fallbackSlug) {
 
 function stripFrontMatter(markdown) {
     return markdown.replace(/^---\s*\r?\n[\s\S]*?\r?\n---\s*(?:\r?\n|$)/, "");
+}
+
+function normalizeDateString(year, month, day) {
+    const y = Number(year);
+    const m = Number(month);
+    const d = Number(day);
+    if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return null;
+    if (m < 1 || m > 12 || d < 1 || d > 31) return null;
+
+    const timestamp = Date.UTC(y, m - 1, d);
+    const check = new Date(timestamp);
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) {
+        return null;
+    }
+
+    const mm = String(m).padStart(2, "0");
+    const dd = String(d).padStart(2, "0");
+    return {
+        date: `${y}-${mm}-${dd}`,
+        timestamp
+    };
+}
+
+function extractPostDate(markdown) {
+    const frontMatterDate = getFrontMatterValue(markdown, "date");
+    if (frontMatterDate) {
+        const match = frontMatterDate.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+        if (match) {
+            const parsed = normalizeDateString(match[1], match[2], match[3]);
+            if (parsed) return parsed;
+        }
+    }
+
+    // 記事末尾などに単独行で書かれた日付（例: 2026-11-8 / 2026-10-31）を後ろから探す。
+    const bodyLines = stripFrontMatter(markdown).split(/\r?\n/);
+    for (let i = bodyLines.length - 1; i >= 0; i--) {
+        const line = bodyLines[i].trim();
+        if (!line) continue;
+        const match = line.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+        if (match) {
+            const parsed = normalizeDateString(match[1], match[2], match[3]);
+            if (parsed) return parsed;
+        }
+    }
+
+    return { date: "", timestamp: 0 };
 }
 
 // --- 1. Theme ---
@@ -214,6 +260,43 @@ function getSlugsFromDirectoryListing(html, listingUrl) {
     return Array.from(slugs);
 }
 
+async function scanPostsManifest() {
+    try {
+        const manifestUrl = siteUrl(`${POSTS_DIRECTORY}index.json`);
+        const response = await fetch(manifestUrl, { cache: "no-cache" });
+        if (!response.ok) return null;
+
+        const data = await response.json();
+        const rawEntries = Array.isArray(data) ? data : (Array.isArray(data?.posts) ? data.posts : null);
+        if (!rawEntries) return null;
+
+        return rawEntries
+            .map((entry) => {
+                if (typeof entry === "string") {
+                    const slug = entry.replace(/\.md$/i, "");
+                    return slug ? { slug } : null;
+                }
+                if (entry && typeof entry === "object" && entry.slug) {
+                    const slug = String(entry.slug).replace(/\.md$/i, "");
+                    const dateMatch = entry.date ? String(entry.date).match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/) : null;
+                    const parsedDate = dateMatch ? normalizeDateString(dateMatch[1], dateMatch[2], dateMatch[3]) : null;
+                    return {
+                        slug,
+                        id: entry.id || slug,
+                        title: entry.title || "",
+                        date: parsedDate ? parsedDate.date : (entry.date || ""),
+                        timestamp: parsedDate ? parsedDate.timestamp : 0,
+                        image: entry.image ? resolvePostResourceUrl(entry.image) : null
+                    };
+                }
+                return null;
+            })
+            .filter(Boolean);
+    } catch (_) {
+        return null;
+    }
+}
+
 async function scanLocalPosts() {
     const directoryUrl = siteUrl(POSTS_DIRECTORY);
     const response = await fetch(directoryUrl);
@@ -271,11 +354,14 @@ async function fetchPostData(slug) {
         const markdown = await response.text();
         const imageMatch = markdown.match(/!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))/);
         const imagePath = imageMatch ? (imageMatch[1] || imageMatch[2]) : null;
+        const parsedDate = extractPostDate(markdown);
 
         return {
             slug,
             id: getMarkdownId(markdown, slug),
             title: getMarkdownTitle(markdown, slug),
+            date: parsedDate.date,
+            timestamp: parsedDate.timestamp,
             image: imagePath ? resolvePostResourceUrl(imagePath) : null
         };
     } catch (error) {
@@ -284,27 +370,48 @@ async function fetchPostData(slug) {
     }
 }
 
+function sortPostsByDate(posts) {
+    return [...posts].sort((a, b) => {
+        const timeDiff = (b.timestamp || 0) - (a.timestamp || 0);
+        if (timeDiff !== 0) return timeDiff;
+        return String(a.slug || "").localeCompare(String(b.slug || ""), "ja");
+    });
+}
+
 async function fetchAllPosts(profile = null) {
-    let slugs = [];
+    // 1. 静的マニフェスト (posts/index.json) があればGitHub APIを使わず高速・無制限に取得。
+    const manifestEntries = await scanPostsManifest();
+    let posts = [];
 
-    // ローカルHTTPサーバーではposts/のディレクトリ一覧を利用。
-    try {
-        slugs = await scanLocalPosts();
-    } catch (_) {
-        // GitHub Pagesではディレクトリ一覧を取得できないため次へ。
-    }
+    if (manifestEntries && manifestEntries.length > 0) {
+        posts = (await Promise.all(
+            manifestEntries.map(async (entry) => {
+                if (entry.title) return entry;
+                return fetchPostData(entry.slug);
+            })
+        )).filter(Boolean);
+    } else {
+        let slugs = [];
 
-    // GitHub PagesではGitHub APIからposts/直下のMarkdownだけ取得。
-    if (slugs.length === 0) {
+        // 2. ローカルHTTPサーバーではposts/のディレクトリ一覧を利用。
         try {
-            slugs = await scanGitHubPosts(profile);
-        } catch (error) {
-            console.warn("GitHub post scan failed:", error);
+            slugs = await scanLocalPosts();
+        } catch (_) {
+            // GitHub Pagesではディレクトリ一覧を取得できないため次へ。
         }
-    }
 
-    const uniqueSlugs = Array.from(new Set(slugs));
-    const posts = (await Promise.all(uniqueSlugs.map(fetchPostData))).filter(Boolean);
+        // 3. フォールバックとしてGitHub APIからposts/直下のMarkdownを取得。
+        if (slugs.length === 0) {
+            try {
+                slugs = await scanGitHubPosts(profile);
+            } catch (error) {
+                console.warn("GitHub post scan failed:", error);
+            }
+        }
+
+        const uniqueSlugs = Array.from(new Set(slugs));
+        posts = (await Promise.all(uniqueSlugs.map(fetchPostData))).filter(Boolean);
+    }
 
     // 投稿IDが重複していると共有先を特定できないため、重複を警告する。
     const seenIds = new Set();
@@ -313,7 +420,7 @@ async function fetchAllPosts(profile = null) {
         seenIds.add(post.id);
     }
 
-    return posts;
+    return sortPostsByDate(posts);
 }
 
 // --- 4. Markdown rendering ---
@@ -325,7 +432,7 @@ function renderMarkdown(markdown, container, isPost = false) {
     }
 
     const source = isPost ? stripFrontMatter(markdown) : markdown;
-    const html = window.marked.parse(source);
+    const html = window.marked.parse(source, { gfm: true, breaks: true });
     if (!isPost) {
         container.innerHTML = html;
         return;
@@ -400,7 +507,7 @@ function createPostCard(post) {
     meta.className = "post-meta";
     const icon = document.createElement("i");
     icon.className = "fa-solid fa-feather-pointed";
-    meta.append(icon, document.createTextNode(" Post"));
+    meta.append(icon, document.createTextNode(post.date ? ` ${post.date}` : " Post"));
 
     const title = document.createElement("div");
     title.className = "post-card-title";
@@ -489,12 +596,13 @@ async function initPostPage() {
 
     try {
         let slug = legacySlug || requestedValue;
+        let matchedPost = null;
 
         // ?id=... の場合、全投稿のMarkdown front matterからIDに対応するファイル名を探す。
         // これによりMarkdownファイル名を変更しても、idを維持すれば古い共有URLが使える。
         if (postId) {
             const posts = await fetchAllPosts(profile);
-            const matchedPost = posts.find((post) => post.id === postId);
+            matchedPost = posts.find((post) => post.id === postId || post.slug === postId) || null;
             if (matchedPost) {
                 slug = matchedPost.slug;
             } else {
@@ -509,11 +617,23 @@ async function initPostPage() {
 
         const markdown = await response.text();
         const title = getMarkdownTitle(markdown, slug);
+        const parsedDate = extractPostDate(markdown);
+        const displayDate = parsedDate.date || matchedPost?.date || "";
 
         if (headerEl) {
+            const elements = [];
+            if (displayDate) {
+                const meta = document.createElement("div");
+                meta.className = "post-meta";
+                const icon = document.createElement("i");
+                icon.className = "fa-regular fa-calendar";
+                meta.append(icon, document.createTextNode(` ${displayDate}`));
+                elements.push(meta);
+            }
             const heading = document.createElement("h1");
             heading.textContent = title;
-            headerEl.replaceChildren(heading);
+            elements.push(heading);
+            headerEl.replaceChildren(...elements);
             addShareButton(headerEl);
         }
 
